@@ -1,0 +1,93 @@
+name: CLI before and after
+
+on:
+  push:
+    branches: ["essai/audit-preuve-3"]
+
+permissions:
+  contents: read
+
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 5
+
+      - uses: ./.github/actions/setup-bun
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.22.1
+
+      - name: New tests on main
+        run: |
+          git log --oneline -5
+          git checkout HEAD~4 -- packages/clawhub/src/cli/commands/packages.ts
+          cd packages/clawhub
+          bun run --cwd ../schema build
+          if bunx vitest run -c vitest.config.ts src/cli/commands/packages.test.ts -t "publisher-qualified names"; then
+            echo "UNEXPECTED: the tests pass on main"
+            exit 1
+          fi
+          git checkout HEAD -- src/cli/commands/packages.ts
+
+      - name: New tests on the previous commit of the pull request
+        run: |
+          git checkout HEAD~2 -- packages/clawhub/src/cli/commands/packages.ts
+          cd packages/clawhub
+          if bunx vitest run -c vitest.config.ts src/cli/commands/packages.test.ts -t "publisher-qualified names"; then
+            echo "UNEXPECTED: the tests pass on the previous commit"
+            exit 1
+          fi
+          git checkout HEAD -- src/cli/commands/packages.ts
+
+      - name: Whole test file on this branch
+        run: cd packages/clawhub && bunx vitest run -c vitest.config.ts src/cli/commands/packages.test.ts
+
+      - name: Build main and this branch
+        run: |
+          set -euo pipefail
+          for version in "HEAD~4 before" "HEAD after"; do
+            set -- $version
+            git checkout "$1" -- packages/clawhub/src
+            bun run --cwd packages/clawhub build
+            cp -a packages/clawhub "packages/clawhub-$2"
+          done
+
+      - name: Run them against the public registry
+        run: |
+          set -euo pipefail
+          export CLAWHUB_CONFIG_PATH="$RUNNER_TEMP/config/config.json"
+          work="$RUNNER_TEMP/work"
+          mkdir -p "$work"
+          node --version
+          show() {
+            local cli=$1 code=0
+            shift
+            echo "\$ clawhub $*"
+            node "packages/$cli/bin/clawdhub.js" --workdir "$work" --no-input "$@" \
+              >"$RUNNER_TEMP/out" 2>"$RUNNER_TEMP/err" </dev/null || code=$?
+            if [ -s "$RUNNER_TEMP/out" ]; then echo "stdout:"; cat "$RUNNER_TEMP/out"; else echo "stdout: (empty)"; fi
+            if [ -s "$RUNNER_TEMP/err" ]; then echo "stderr:"; cat "$RUNNER_TEMP/err"; else echo "stderr: (empty)"; fi
+            echo "exit status: $code"
+            echo
+          }
+          for cli in clawhub-before clawhub-after; do
+            echo "################ $cli"
+            show "$cli" package inspect @yoshiakefasu/episodic-claw
+            show "$cli" package audit @yoshiakefasu/episodic-claw --version 0.5.1
+            show "$cli" package publication @yoshiakefasu/episodic-claw --version 0.5.1
+            show "$cli" package readiness @yoshiakefasu/episodic-claw
+            show "$cli" package migration-status @yoshiakefasu/episodic-claw
+            show "$cli" package audit @yoshiakefasu/episodic-claw --version 9.9.9
+            show "$cli" package publication episodic-claw --version 0.5.1
+            show "$cli" package publication @composio/slack --version 0.1.2
+            show "$cli" package readiness @yoshiakefasu/not-a-plugin
+            show "$cli" package publication composio-slack --version 0.1.2
+            show "$cli" package audit sentry --version 1.0.2
+            show "$cli" package readiness venice
+            show "$cli" package readiness search
+          done
